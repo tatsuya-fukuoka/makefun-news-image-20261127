@@ -7,3 +7,4 @@ const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
 mkdirSync(outDir, { recursive: true });
 copyFileSync(join(here, "entry.png"), join(outDir, "entry.png"));
+console.log(`copied entry.png -> ${join(outDir, "entry.png")}`);

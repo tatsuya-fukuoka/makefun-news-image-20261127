@@ -1,319 +1,389 @@
 #!/usr/bin/env python3
-"""Build entry.png: a newspaper front-page infographic for 27 November 2026.
+"""Render the 'THE WORLD IN ONE DAY' front page for Friday 27 November 2026.
 
-Deterministic: fixed fonts, no randomness, no timestamps. All text is rendered
-with PIL TrueType fonts; pictograms are flat PIL shapes. Drawn at 2x and
-downsampled for smooth edges.
+Deterministic: no randomness, no timestamps. Output: entry.png beside this file.
+All coordinates below are in 1x (1024x1024) units; drawing happens at 2x.
 """
 import math
 import os
+
 from PIL import Image, ImageDraw, ImageFont
 
 W = H = 1024
 S = 2  # supersampling factor
+
 PAPER = (245, 240, 227)
 TINT = (231, 224, 205)
 INK = (18, 18, 18)
 RED = (200, 30, 36)
 GREY = (120, 116, 106)
-WHITE = (250, 247, 240)
+OFFWHITE = (250, 247, 240)
+WHITE = (255, 255, 255)
 
 FONT_DIR = "/usr/share/fonts/truetype/noto/"
 F_BLACK = FONT_DIR + "NotoSans-Black.ttf"
 F_BOLD = FONT_DIR + "NotoSans-Bold.ttf"
 F_REG = FONT_DIR + "NotoSans-Regular.ttf"
 
-_fc = {}
-
-
-def font(path, size):
-    key = (path, size)
-    if key not in _fc:
-        _fc[key] = ImageFont.truetype(path, int(round(size * S)))
-    return _fc[key]
-
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 img = Image.new("RGB", (W * S, H * S), PAPER)
 d = ImageDraw.Draw(img)
 
 
+# ---------------------------------------------------------------- primitives
+def font(path, size):
+    return ImageFont.truetype(path, int(round(size * S)))
+
+
 def sc(pts):
-    return [v * S for v in pts]
+    return [(x * S, y * S) for x, y in pts]
 
 
-def rect(x0, y0, x1, y1, fill=None, outline=None, width=1):
-    d.rectangle(sc([x0, y0, x1, y1]), fill=fill, outline=outline, width=width * S)
+def rect(x0, y0, x1, y1, fill=None, outline=None, w=1, r=0):
+    box = [x0 * S, y0 * S, x1 * S, y1 * S]
+    if r:
+        d.rounded_rectangle(box, radius=r * S, fill=fill, outline=outline, width=int(w * S))
+    else:
+        d.rectangle(box, fill=fill, outline=outline, width=int(w * S))
 
 
-def rrect(x0, y0, x1, y1, r, fill=None, outline=None, width=1):
-    d.rounded_rectangle(sc([x0, y0, x1, y1]), radius=r * S, fill=fill,
-                        outline=outline, width=width * S)
+def poly(pts, fill, outline=None):
+    d.polygon(sc(pts), fill=fill, outline=outline)
 
 
-def ell(x0, y0, x1, y1, fill=None, outline=None, width=1):
-    d.ellipse(sc([x0, y0, x1, y1]), fill=fill, outline=outline, width=width * S)
+def line(pts, fill, w):
+    d.line(sc(pts), fill=fill, width=int(round(w * S)), joint="curve")
 
 
-def poly(pts, fill=None):
-    d.polygon([(x * S, y * S) for x, y in pts], fill=fill)
+def circle(cx, cy, r, fill=None, outline=None, w=1):
+    d.ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S],
+              fill=fill, outline=outline, width=int(round(w * S)))
 
 
-def line(pts, fill=INK, width=1):
-    d.line([(x * S, y * S) for x, y in pts], fill=fill, width=int(width * S), joint="curve")
-
-
-def rot_ellipse(cx, cy, rx, ry, ang_deg, n=72):
+def rot(pts, ang_deg, cx, cy):
     a = math.radians(ang_deg)
-    out = []
-    for i in range(n):
-        t = 2 * math.pi * i / n
-        x, y = rx * math.cos(t), ry * math.sin(t)
-        out.append((cx + x * math.cos(a) - y * math.sin(a),
-                    cy + x * math.sin(a) + y * math.cos(a)))
-    return out
+    ca, sa = math.cos(a), math.sin(a)
+    return [(cx + (x - cx) * ca - (y - cy) * sa, cy + (x - cx) * sa + (y - cy) * ca)
+            for x, y in pts]
 
 
-def text_w(s, f):
-    return d.textlength(s, font=f) / S
+def text_width(txt, f, spacing=0.0):
+    """Width in 1x units of txt rendered with letter spacing (1x units)."""
+    if not txt:
+        return 0.0
+    total = sum(f.getlength(c) for c in txt) / S
+    return total + spacing * (len(txt) - 1)
 
 
-def text(x, y, s, f, fill=INK):
-    d.text((x * S, y * S), s, font=f, fill=fill)
+def draw_text(x, y, txt, f, fill, spacing=0.0):
+    """Draw at 1x position (x, y = top of the ascender box), letter-spaced."""
+    if spacing == 0:
+        d.text((x * S, y * S), txt, font=f, fill=fill)
+        return
+    cx = x * S
+    for c in txt:
+        d.text((cx, y * S), c, font=f, fill=fill)
+        cx += f.getlength(c) + spacing * S
 
 
-def spaced(x, y, s, f, fill, track):
-    for ch in s:
-        text(x, y, ch, f, fill)
-        x += text_w(ch, f) + track
-    return x
+def ink_box(txt, f):
+    """Return (top, bottom) of the glyph ink in 1x units relative to y origin."""
+    b = d.textbbox((0, 0), txt, font=f)
+    return b[1] / S, b[3] / S
 
 
-def spaced_w(s, f, track):
-    return sum(text_w(c, f) + track for c in s) - track
+def wrap(txt, f, max_w):
+    lines, cur = [], ""
+    for word in txt.split():
+        trial = (cur + " " + word).strip()
+        if text_width(trial, f) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines
 
 
-# ----------------------------------------------------------------- pictograms
+def balanced2(txt, f):
+    """Split into two lines with the narrowest possible widest line."""
+    words = txt.split()
+    best = None
+    for k in range(1, len(words)):
+        a, b = " ".join(words[:k]), " ".join(words[k:])
+        m = max(text_width(a, f), text_width(b, f))
+        if best is None or m < best[0]:
+            best = (m, [a, b])
+    return best[1]
+
+
+def fit_headline(txt, max_w, max_lines=2, hi=34, lo=14):
+    size = hi
+    while size >= lo:
+        f = font(F_BLACK, size)
+        lines = wrap(txt, f, max_w)
+        if len(lines) <= max_lines and all(text_width(l, f) <= max_w for l in lines):
+            return f, lines, size
+        size -= 0.5
+    f = font(F_BLACK, lo)
+    return f, wrap(txt, f, max_w), lo
+
+
+# ------------------------------------------------------------------- header
+MARGIN = 28
+rect(MARGIN, 14, W - MARGIN, 16.5, fill=INK)
+
+title = "THE WORLD IN ONE DAY"
+tf = font(F_BOLD, 21)
+tsp = 7.0
+tw = text_width(title, tf, tsp)
+t0, t1 = ink_box("THE", tf)
+draw_text((W - tw) / 2, 24 - t0, title, tf, RED, tsp)
+rect(MARGIN, 54, W - MARGIN, 55.2, fill=INK)
+
+date = "FRIDAY 27 NOVEMBER 2026"
+dsize = 80
+while True:
+    df = font(F_BLACK, dsize)
+    if text_width(date, df) <= W - 2 * MARGIN:
+        break
+    dsize -= 0.5
+dw = text_width(date, df)
+d0, d1 = ink_box(date, df)
+DATE_TOP = 63
+draw_text((W - dw) / 2, DATE_TOP - d0, date, df, INK)
+date_bottom = DATE_TOP + (d1 - d0)
+y = date_bottom + 9
+rect(MARGIN, y, W - MARGIN, y + 5, fill=INK)
+rect(MARGIN, y + 8.5, W - MARGIN, y + 9.7, fill=INK)
+BODY_TOP = y + 9.7 + 12
+
+# ------------------------------------------------------------------- footer
+FOOT_TOP = 944
+BODY_BOTTOM = FOOT_TOP - 12
+
+
+# --------------------------------------------------------------- pictograms
+# Each takes the top-left (ox, oy) of a 156x156 square; art spans ~150px.
 def pic_drone(ox, oy):
-    # quadcopter: X arms, four rotor rings, body, camera eye; motion dashes
-    cx, cy = ox + 75, oy + 74
-    for dx, dy in ((-44, -34), (44, -34), (-44, 34), (44, 34)):
-        line([(cx, cy), (cx + dx, cy + dy)], fill=INK, width=7)
-    for dx, dy in ((-44, -34), (44, -34), (-44, 34), (44, 34)):
-        ell(cx + dx - 24, cy + dy - 9, cx + dx + 24, cy + dy + 9, outline=INK, width=4)
-        ell(cx + dx - 3, cy + dy - 3, cx + dx + 3, cy + dy + 3, fill=INK)
-    rrect(cx - 20, cy - 13, cx + 20, cy + 13, 8, fill=RED)
-    ell(cx - 8, cy + 8, cx + 8, cy + 24, fill=INK)
-    ell(cx - 3, cy + 12, cx + 3, cy + 18, fill=PAPER)
-    for yy, x0, x1 in ((18, 6, 30), (130, 4, 26), (130, 118, 142)):
-        line([(ox + x0, oy + yy), (ox + x1, oy + yy)], fill=GREY, width=3)
+    cx, cy = ox + 78, oy + 78
+    corners = [(-44, -44), (44, -44), (-44, 44), (44, 44)]
+    for dx, dy in corners:                      # X arms
+        line([(cx, cy), (cx + dx, cy + dy)], INK, 7)
+    for dx, dy in corners:                      # rotor rings
+        circle(cx + dx, cy + dy, 25, fill=OFFWHITE, outline=INK, w=4)
+        circle(cx + dx, cy + dy, 4.5, fill=INK)
+        line([(cx + dx - 17, cy + dy), (cx + dx + 17, cy + dy)], GREY, 2.5)
+    rect(cx - 26, cy - 20, cx + 26, cy + 20, fill=RED, outline=INK, w=3.5, r=11)
+    circle(cx, cy + 3, 10.5, fill=INK)          # camera eye
+    circle(cx, cy + 3, 5.5, fill=OFFWHITE)
+    circle(cx - 1.5, cy + 1.5, 1.8, fill=INK)
+    rect(cx - 9, cy - 14, cx + 9, cy - 10, fill=OFFWHITE, r=2)  # status strip
 
 
-def pic_sinkingship(ox, oy):
-    # tilted tanker going down at the bow, waves over the hull
-    poly([(ox + 16, oy + 62), (ox + 118, oy + 84), (ox + 108, oy + 106),
-          (ox + 26, oy + 88)], fill=INK)
-    rect(ox + 34, oy + 48, ox + 58, oy + 68, fill=GREY)
-    poly([(ox + 60, oy + 52), (ox + 84, oy + 58), (ox + 84, oy + 76), (ox + 60, oy + 70)], fill=RED)
-    line([(ox + 100, oy + 66), (ox + 108, oy + 40)], fill=INK, width=3)
-    # bubbles rising
-    for bx, by, r in ((124, 52, 5), (134, 34, 4), (118, 22, 3), (140, 58, 3)):
-        ell(ox + bx - r, oy + by - r, ox + bx + r, oy + by + r, outline=INK, width=2)
-    # waves
-    for k, (yy, col) in enumerate(((102, INK), (120, GREY), (136, INK))):
+def pic_tanker(ox, oy):
+    px, py = ox + 78, oy + 78
+    ang = 13                                   # right end dips down
+    L = lambda pts: rot([(ox + 3 + x, oy + 16 + y) for x, y in pts], ang, px, py + 8)
+    hull = L([(8, 62), (142, 62), (126, 96), (24, 96)])
+    poly(hull, INK)
+    stripe = L([(11, 68), (139, 68), (137, 73), (13, 73)])
+    poly(stripe, RED)
+    deck = L([(20, 56), (130, 56), (130, 62), (20, 62)])
+    poly(deck, GREY)
+    cabin = L([(18, 36), (44, 36), (44, 56), (18, 56)])
+    poly(cabin, OFFWHITE, INK)
+    bridge = L([(22, 28), (40, 28), (40, 36), (22, 36)])
+    poly(bridge, INK)
+    funnel = L([(26, 18), (34, 18), (34, 28), (26, 28)])
+    poly(funnel, RED)
+    for x0 in (56, 82, 108):                    # deck tanks / pipes
+        poly(L([(x0, 49), (x0 + 18, 49), (x0 + 18, 56), (x0, 56)]), GREY)
+    # water: filled wave band over the lower hull
+    def wave(base, amp, phase):
         pts = []
         for i in range(0, 151, 3):
-            pts.append((ox + i, oy + yy + 5 * math.sin((i + k * 25) / 150 * 6 * math.pi)))
-        line(pts, fill=col, width=4)
+            pts.append((ox + 3 + i, oy + 3 + base + amp * math.sin(i / 150 * 4 * math.pi + phase)))
+        return pts
+    w1 = wave(106, 3.5, 0.0)
+    poly(w1 + [(ox + 153, oy + 153), (ox + 3, oy + 153)], TINT)
+    line(w1, INK, 3.2)
+    w2 = wave(121, 3.5, 1.6)
+    line(w2, INK, 3.2)
+    w3 = wave(136, 3.5, 3.2)
+    line(w3, GREY, 3.2)
+    for bx, by, br in [(ox + 122, oy + 88, 3), (ox + 131, oy + 72, 4.5),
+                       (ox + 118, oy + 58, 3), (ox + 128, oy + 42, 5)]:
+        circle(bx, by, br, fill=OFFWHITE, outline=INK, w=1.8)
 
 
 def pic_refinery(ox, oy):
-    # storage tanks + tower; flame and smoke above
-    rrect(ox + 8, oy + 84, ox + 62, oy + 132, 6, fill=INK)
-    rrect(ox + 70, oy + 84, ox + 124, oy + 132, 6, fill=GREY)
-    rect(ox + 92, oy + 34, ox + 104, oy + 132, fill=INK)
-    rect(ox + 86, oy + 30, ox + 110, oy + 38, fill=INK)
-    # flame
-    poly([(ox + 88, oy + 30), (ox + 94, oy + 8), (ox + 99, oy + 20),
-          (ox + 103, oy + 2), (ox + 110, oy + 30)], fill=RED)
-    poly([(ox + 94, oy + 30), (ox + 99, oy + 16), (ox + 104, oy + 30)], fill=INK)
+    x, y = ox + 3, oy + 3
+    base = y + 130
+    # tower
+    rect(x + 112, y + 54, x + 130, base, fill=GREY, outline=INK, w=3)
+    for k in range(4):
+        yy = y + 66 + k * 15
+        line([(x + 112, yy), (x + 130, yy)], INK, 2.5)
+    # tanks
+    rect(x + 6, y + 70, x + 60, base, fill=OFFWHITE, outline=INK, w=3.5, r=9)
+    rect(x + 64, y + 88, x + 106, base, fill=OFFWHITE, outline=INK, w=3.5, r=8)
+    for tx0, tx1, ty in ((x + 6, x + 60, y + 86), (x + 64, x + 106, y + 102)):
+        line([(tx0 + 4, ty), (tx1 - 4, ty)], GREY, 2.5)
+    rect(x + 28, y + 58, x + 38, y + 70, fill=INK)          # tank hatch
+    line([(x, base + 2), (x + 150, base + 2)], INK, 4)
     # smoke puffs
-    for sx, sy, r in ((52, 22, 12), (70, 12, 9), (36, 12, 8)):
-        ell(ox + sx - r, oy + sy - r, ox + sx + r, oy + sy + r, fill=GREY)
-    rect(ox + 4, oy + 132, ox + 146, oy + 140, fill=INK)
-    line([(ox + 20, oy + 96), (ox + 20, oy + 122)], fill=WHITE, width=2)
-    line([(ox + 82, oy + 96), (ox + 82, oy + 122)], fill=WHITE, width=2)
+    for px, py, pr in [(x + 100, y + 22, 11), (x + 84, y + 12, 9), (x + 66, y + 14, 12),
+                       (x + 50, y + 6, 8), (x + 36, y + 14, 10)]:
+        circle(px, py, pr, fill=GREY, outline=INK, w=2)
+    # flame
+    fx, fy = x + 121, y + 54
+    flame = [(fx - 11, fy), (fx - 8, fy - 14), (fx - 2, fy - 22), (fx - 1, fy - 32),
+             (fx + 6, fy - 20), (fx + 10, fy - 11), (fx + 11, fy)]
+    poly(flame, RED, INK)
+    poly([(fx - 5, fy), (fx - 3, fy - 9), (fx + 1, fy - 14), (fx + 5, fy - 6), (fx + 6, fy)], OFFWHITE)
 
 
 def pic_chain(ox, oy):
-    # two chain links, one broken open, with a gap and motion marks
-    poly(rot_ellipse(ox + 48, oy + 66, 34, 20, -30), fill=None)
-    # left link (closed) drawn as thick ring
-    pts = rot_ellipse(ox + 48, oy + 62, 32, 19, -30)
-    line(pts + [pts[0]], fill=INK, width=11)
-    # right link (broken): arc with a gap
-    pts = rot_ellipse(ox + 104, oy + 92, 32, 19, -30)
-    line(pts[10:58], fill=GREY, width=11)
-    line(pts[64:] + pts[:4], fill=GREY, width=11)
-    # break sparks
-    for dx, dy in ((-8, -14), (2, -18), (12, -12)):
-        line([(ox + 92 + dx, oy + 62 + dy + 12), (ox + 92 + dx, oy + 62 + dy)], fill=RED, width=3)
-    # freed figures: simple raised-arm person
-    ell(ox + 118, oy + 16, ox + 132, oy + 30, fill=RED)
-    line([(ox + 125, oy + 30), (ox + 125, oy + 52)], fill=INK, width=5)
-    line([(ox + 125, oy + 36), (ox + 110, oy + 24)], fill=INK, width=4)
-    line([(ox + 125, oy + 36), (ox + 140, oy + 24)], fill=INK, width=4)
-    line([(ox + 125, oy + 52), (ox + 116, oy + 70)], fill=INK, width=4)
-    line([(ox + 125, oy + 52), (ox + 134, oy + 70)], fill=INK, width=4)
+    x, y = ox + 3, oy + 12
+    # link B (right): oval with a clean break across its top edge
+    rect(x + 62, y + 34, x + 146, y + 100, outline=INK, w=12, r=33)
+    poly([(x + 100, y + 26), (x + 118, y + 26), (x + 118, y + 52), (x + 100, y + 52)], TINT)
+    # link A (left): intact oval, threaded through B
+    rect(x + 4, y + 34, x + 90, y + 100, outline=INK, w=12, r=33)
+    # re-draw B's lower-left crossing over A so the links read as interlocked
+    line([(x + 70, y + 94), (x + 80, y + 99)], INK, 12)
+    # flared broken ends and red break marks
+    line([(x + 96, y + 40), (x + 100, y + 52)], INK, 6)
+    line([(x + 122, y + 40), (x + 118, y + 52)], INK, 6)
+    for (x0, y0, x1, y1) in [(x + 109, y + 26, x + 109, y + 8), (x + 99, y + 26, x + 90, y + 12),
+                             (x + 119, y + 26, x + 128, y + 12), (x + 88, y + 34, x + 78, y + 28),
+                             (x + 130, y + 34, x + 140, y + 28)]:
+        line([(x0, y0), (x1, y1)], RED, 4)
 
 
 def pic_missile(ox, oy):
-    # diagonal missile with fins and exhaust, star accents
-    line([(ox + 44, oy + 106), (ox + 100, oy + 50)], fill=INK, width=20)
-    poly([(ox + 100, oy + 50), (ox + 118, oy + 30), (ox + 124, oy + 26),
-          (ox + 122, oy + 44), (ox + 106, oy + 62)], fill=RED)
-    poly([(ox + 52, oy + 92), (ox + 34, oy + 96), (ox + 48, oy + 110)], fill=GREY)
-    poly([(ox + 92, oy + 52), (ox + 96, oy + 34), (ox + 110, oy + 48)], fill=GREY)
+    cx, cy = ox + 78, oy + 78
+    R = lambda pts: rot([(cx + a * 1.2, cy + b * 1.2) for a, b in pts], 45, cx, cy)
     # exhaust flame
-    poly([(ox + 40, oy + 102), (ox + 22, oy + 118), (ox + 16, oy + 132),
-          (ox + 30, oy + 128), (ox + 46, oy + 116)], fill=RED)
-    poly([(ox + 38, oy + 108), (ox + 28, oy + 120), (ox + 38, oy + 118)], fill=INK)
-    # smoke trail dots
-    for bx, by, r in ((20, 96, 4), (12, 112, 5), (26, 130, 4), (8, 84, 3)):
-        ell(ox + bx - r, oy + by - r, ox + bx + r, oy + by + r, fill=GREY)
-    # stars
-    for sx, sy in ((30, 26), (128, 116), (70, 16)):
-        line([(ox + sx - 6, oy + sy), (ox + sx + 6, oy + sy)], fill=INK, width=2)
-        line([(ox + sx, oy + sy - 6), (ox + sx, oy + sy + 6)], fill=INK, width=2)
+    poly(R([(-8, 28), (8, 28), (0, 62)]), RED, INK)
+    poly(R([(-4, 28), (4, 28), (0, 46)]), OFFWHITE)
+    # fins
+    poly(R([(-9, 6), (-27, 34), (-9, 28)]), INK)
+    poly(R([(9, 6), (27, 34), (9, 28)]), INK)
+    # body and nose
+    poly(R([(-10, -40), (10, -40), (10, 30), (-10, 30)]), OFFWHITE, INK)
+    poly(R([(-10, -40), (10, -40), (0, -68)]), RED, INK)
+    poly(R([(-10, 14), (10, 14), (10, 24), (-10, 24)]), RED)
+    poly(R([(-10, -8), (10, -8), (10, -2), (-10, -2)]), INK)
+    wx, wy = R([(0, -22)])[0]
+    circle(wx, wy, 6, fill=INK)
+    circle(wx, wy, 2.8, fill=OFFWHITE)
+    # re-outline body edges crisply
+    for (a, b) in [((-10, -40), (-10, 30)), ((10, -40), (10, 30))]:
+        line(R([a, b]), INK, 3)
+    # plus-sign stars
+    for sx, sy, sz, col in [(ox + 26, oy + 120, 8, INK), (ox + 122, oy + 126, 6, RED),
+                            (ox + 26, oy + 34, 6, RED), (ox + 128, oy + 66, 7, INK)]:
+        line([(sx - sz, sy), (sx + sz, sy)], col, 3)
+        line([(sx, sy - sz), (sx, sy + sz)], col, 3)
 
 
 def pic_virus(ox, oy):
-    # microbe: spiked circle with inner dots, plus a medical cross badge
-    cx, cy = ox + 66, oy + 70
-    for k in range(10):
-        a = 2 * math.pi * k / 10
-        x0, y0 = cx + 34 * math.cos(a), cy + 34 * math.sin(a)
-        x1, y1 = cx + 50 * math.cos(a), cy + 50 * math.sin(a)
-        line([(x0, y0), (x1, y1)], fill=INK, width=5)
-        ell(x1 - 6, y1 - 6, x1 + 6, y1 + 6, fill=INK)
-    ell(cx - 36, cy - 36, cx + 36, cy + 36, fill=RED)
-    for dx, dy, r in ((-14, -8, 7), (12, -16, 5), (4, 12, 8), (-16, 14, 4), (16, 6, 4)):
-        ell(cx + dx - r, cy + dy - r, cx + dx + r, cy + dy + r, fill=PAPER)
-    # cross badge
-    bx, by = ox + 116, oy + 108
-    ell(bx - 20, by - 20, bx + 20, by + 20, fill=INK, outline=WHITE, width=3)
-    rect(bx - 3, by - 11, bx + 3, by + 11, fill=WHITE)
-    rect(bx - 11, by - 3, bx + 11, by + 3, fill=WHITE)
+    cx, cy = ox + 72, oy + 84
+    n = 12
+    for i in range(n):
+        a = math.radians(i * 360 / n + 15)
+        ux, uy = math.cos(a), math.sin(a)
+        line([(cx + 34 * ux, cy + 34 * uy), (cx + 52 * ux, cy + 52 * uy)], INK, 5)
+        circle(cx + 55 * ux, cy + 55 * uy, 7, fill=RED, outline=INK, w=2.5)
+    circle(cx, cy, 40, fill=RED, outline=INK, w=4)
+    for dx, dy, r in [(-14, -12, 7), (12, -18, 5), (16, 8, 8), (-8, 14, 6),
+                      (-22, 8, 4), (2, -2, 4), (6, 24, 4)]:
+        circle(cx + dx, cy + dy, r, fill=OFFWHITE)
+    # badge with medical cross
+    bx, by = ox + 124, oy + 30
+    circle(bx, by, 20, fill=INK, outline=OFFWHITE, w=2.5)
+    rect(bx - 12, by - 4, bx + 12, by + 4, fill=WHITE)
+    rect(bx - 4, by - 12, bx + 4, by + 12, fill=WHITE)
 
 
-# -------------------------------------------------------------------- stories
+# ------------------------------------------------------------------- panels
 STORIES = [
     ("MIDDLE EAST", "DRONE STRIKE IN KUWAIT KILLS TWO ITALIANS", "Tehran denies the attack", pic_drone),
-    ("EUROPE", "DIESEL TANKER SINKS OFF IBIZA", "One crew member dead", pic_sinkingship),
+    ("EUROPE", "DIESEL TANKER SINKS OFF IBIZA", "One crew member dead", pic_tanker),
     ("ASIA", "BANGKOK REFINERY BLAST INJURES SEVEN", "Four in critical condition", pic_refinery),
     ("INDIA", "DELHI RAID FREES 164 FOREIGNERS", "Cyber slavery racket busted", pic_chain),
     ("KOREA", "KIM ORDERS NUCLEAR EXPANSION", "Pyongyang vows a bigger arsenal", pic_missile),
     ("HEALTH", "EBOLA CASES PASS 12,000 IN CONGO", "The outbreak keeps spreading", pic_virus),
 ]
-BRIEFS = [
-    "HONG KONG MARKS DEADLY FIRE ANNIVERSARY",
-    "SHENZHOU-24 CARRIES FIRST PAKISTANI ASTRONAUT",
-    "UK NET MIGRATION NEAR 30-YEAR LOW",
-]
+
+GAP_X, GAP_Y = 14, 12
+PW = (W - 2 * MARGIN + 4 - GAP_X) / 2
+PH = (BODY_BOTTOM - BODY_TOP - 2 * GAP_Y) / 3
+PX0 = MARGIN - 2
+TAG_H = 26
+SQ = 156
+tagf = font(F_BOLD, 13)
+subf = font(F_REG, 17)
 
 
-def wrap(s, f, maxw):
-    lines, cur = [], ""
-    for word in s.split():
-        t = (cur + " " + word).strip()
-        if text_w(t, f) <= maxw:
-            cur = t
-        else:
-            lines.append(cur)
-            cur = word
-    lines.append(cur)
-    return lines
+def draw_panel(col, row, story):
+    tag, head, sub, pic = story
+    x0 = PX0 + col * (PW + GAP_X)
+    y0 = BODY_TOP + row * (PH + GAP_Y)
+    rect(x0, y0, x0 + PW, y0 + PH, fill=PAPER, outline=INK, w=2.5)
+    # red tag
+    sp = 2.6
+    tgw = text_width(tag, tagf, sp)
+    rect(x0, y0, x0 + tgw + 22, y0 + TAG_H, fill=RED)
+    a, b = ink_box("H", tagf)
+    draw_text(x0 + 11, y0 + (TAG_H - (b - a)) / 2 - a, tag, tagf, WHITE, sp)
+    # pictogram square
+    sx = x0 + 14
+    sy = y0 + TAG_H + (PH - TAG_H - SQ) / 2
+    rect(sx, sy, sx + SQ, sy + SQ, fill=TINT, outline=INK, w=1.5)
+    pic(sx, sy)
+    # text block
+    tx = sx + SQ + 16
+    tw_max = x0 + PW - 14 - tx
+    hf, lines, size = fit_headline(head, tw_max)
+    lh = size * 1.14
+    sub_lines = wrap(sub, subf, tw_max)
+    sub_h = len(sub_lines) * 17 * 1.3
+    block = len(lines) * lh + 9 + 3 + 9 + sub_h
+    ty = sy + (SQ - block) / 2 + 2
+    for i, ln in enumerate(lines):
+        draw_text(tx, ty + i * lh, ln, hf, INK)
+    ry = ty + len(lines) * lh + 9
+    rect(tx, ry, tx + 46, ry + 3.5, fill=RED)
+    for i, ln in enumerate(sub_lines):
+        draw_text(tx, ry + 13 + i * 17 * 1.3, ln, subf, GREY)
 
 
-def fit_headline(s, maxw, hi=26, lo=18):
-    for size in range(hi, lo - 1, -1):
-        f = font(F_BLACK, size)
-        ls = wrap(s, f, maxw)
-        if len(ls) <= 2 and all(text_w(l, f) <= maxw for l in ls):
-            return size, f, ls
-    raise SystemExit("headline does not fit: " + s)
+for i, st in enumerate(STORIES):
+    draw_panel(i % 2, i // 2, st)
 
-
-def fit_line(s, path, maxw, hi, lo):
-    for size in range(hi, lo - 1, -1):
-        f = font(path, size)
-        if text_w(s, f) <= maxw:
-            return size, f
-    raise SystemExit("line does not fit: " + s)
-
-
-# --------------------------------------------------------------------- header
-M = 24
-rect(M, 14, W - M, 18, fill=INK)
-f_small = font(F_BOLD, 15)
-label = "THE WORLD IN ONE DAY"
-tw = spaced_w(label, f_small, 7)
-spaced((W - tw) / 2, 24, label, f_small, RED, 7)
-rect(M, 46, W - M, 47.5, fill=INK)
-date = "FRIDAY 27 NOVEMBER 2026"
-dsize, fdate = fit_line(date, F_BLACK, W - 2 * M, 80, 20)
-dw = text_w(date, fdate)
-text((W - dw) / 2, 50 + (46 - dsize) * 0.15 - 2, date, fdate, INK)
-HEAD_END = 119
-rect(M, HEAD_END, W - M, HEAD_END + 4, fill=INK)
-rect(M, HEAD_END + 7, W - M, HEAD_END + 8.5, fill=INK)
-
-# ----------------------------------------------------------------------- grid
-GRID_TOP = HEAD_END + 16
-FOOT_TOP = 936
-GAP = 12
-PW = (W - 2 * M - GAP) // 2
-PH = (FOOT_TOP - 10 - GRID_TOP - 2 * GAP) // 3
-PIC = 150
-
-for i, (tag, head, sub, pic) in enumerate(STORIES):
-    col, row = i % 2, i // 2
-    px = M + col * (PW + GAP)
-    py = GRID_TOP + row * (PH + GAP)
-    rect(px, py, px + PW, py + PH, outline=INK, width=2)
-    ft = font(F_BOLD, 14)
-    tww = spaced_w(tag, ft, 2)
-    rect(px, py, px + tww + 24, py + 26, fill=RED)
-    spaced(px + 12, py + 3, tag, ft, WHITE, 2)
-    bs = 156
-    bx, by = px + 12, py + 26 + (PH - 26 - bs) / 2
-    rect(bx, by, bx + bs, by + bs, fill=TINT)
-    pic(bx + (bs - PIC) / 2, by + (bs - PIC) / 2)
-    tx = bx + bs + 14
-    tmax = px + PW - 12 - tx
-    hs, hf, hl = fit_headline(head, tmax)
-    lh = hs * 1.28
-    ss, sf = fit_line(sub, F_REG, tmax, 17, 13)
-    block_h = lh * len(hl) + 8 + ss * 1.3
-    ty = by + (bs - block_h) / 2
-    for k, l in enumerate(hl):
-        text(tx, ty + k * lh, l, hf, INK)
-    ry = ty + lh * len(hl) + 3
-    rect(tx, ry, tx + 36, ry + 3, fill=RED)
-    text(tx, ry + 7, sub, sf, (60, 57, 50))
-
-# --------------------------------------------------------------------- footer
+# ------------------------------------------------------------------- footer
 rect(0, FOOT_TOP, W, H, fill=INK)
 rect(0, FOOT_TOP, W, FOOT_TOP + 4, fill=RED)
-fb = font(F_BOLD, 16)
-y = FOOT_TOP + 11
-for b in BRIEFS:
-    assert text_w(b, fb) <= W - 2 * M - 30, b
-    cy = y + 11
-    ell(M + 2, cy - 5, M + 12, cy + 5, fill=RED)
-    text(M + 26, y, b, fb, WHITE)
-    y += 25
+briefs = ["HONG KONG MARKS DEADLY FIRE ANNIVERSARY",
+          "SHENZHOU-24 CARRIES FIRST PAKISTANI ASTRONAUT",
+          "UK NET MIGRATION NEAR 30-YEAR LOW"]
+bf = font(F_BOLD, 15)
+colw = (W - 2 * MARGIN) / 3
+for i, br in enumerate(briefs):
+    x0 = MARGIN + i * colw
+    lines = balanced2(br, bf)
+    lh = 20
+    top = FOOT_TOP + 4 + ((H - FOOT_TOP - 4) - len(lines) * lh) / 2
+    a, b = ink_box("H", bf)
+    circle(x0 + 5, top + lh / 2 - 0.5, 4.5, fill=RED)
+    for j, ln in enumerate(lines):
+        draw_text(x0 + 18, top + j * lh + (lh - (b - a)) / 2 - a, ln, bf, WHITE)
 
+# ------------------------------------------------------------------- output
 out = img.resize((W, H), Image.LANCZOS)
-dest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entry.png")
-out.save(dest, format="PNG", optimize=True)
-print("wrote", dest)
+out.save(os.path.join(HERE, "entry.png"), optimize=True)
